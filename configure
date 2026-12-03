@@ -4,10 +4,16 @@
 #   ./configure                         auto-detect (no nvcc / Vulkan -> those tests are skipped)
 #   ./configure --cuda=/usr/local/cuda-11.4
 #   ./configure --nvcc=/opt/cuda/bin/nvcc --arch=61,86
-#   ./configure --host-cxx=g++-10       C++ compiler (also host compiler for nvcc)
+#   ./configure --host-cxx=g++-13       C++ compiler (also host compiler for nvcc)
 #   ./configure --without-cuda          no CUDA tests
 #   ./configure --without-vulkan        no Vulkan tests
 #   ./configure --rocm=/opt/rocm --rocm-arch=gfx1035   ROCm (AMD) with one target
+#
+# If the system g++/clang is newer than the CUDA toolkit supports, configure
+# looks for an older one that is installed (g++-13, g++-12, ...) and uses it;
+# if there is none, it passes -allow-unsupported-compiler to nvcc.  A glibc
+# newer than the CUDA math headers (cospi/rsqrt noexcept clash) is handled by
+# passing -U_GNU_SOURCE to nvcc.
 
 CUDA_DIR=""
 NVCC=""
@@ -17,6 +23,7 @@ EXTRA=""
 WITH_CUDA=auto
 WITH_VULKAN=auto
 WITH_ROCM=auto
+FALLBACK=yes
 ROCM_DIR=""
 HIPCC=""
 ROCM_ARCHS=""
@@ -32,8 +39,10 @@ usage: ./configure [options]
   --without-rocm                do not build the ROCm tests
   --rocm-arch=LIST              AMD GPU targets, e.g. gfx1035 or gfx1100,gfx90a (default: common ones + this machine)
   --arch=LIST                   compute capabilities, e.g. 61 or 61,86 (default: all supported)
-  --host-cxx=CXX                C++ compiler (also host compiler for nvcc), e.g. g++-10
+  --host-cxx=CXX                C++ compiler (also host compiler for nvcc), e.g. g++-13
   --allow-unsupported-compiler  pass -allow-unsupported-compiler to nvcc
+  --no-host-cxx-fallback        fail instead of switching to an older g++/clang
+                                when nvcc rejects the default one
 EOF
     exit 0
 }
@@ -50,6 +59,7 @@ for arg in "$@"; do
         --arch=*)     ARCHS=$(echo "${arg#*=}" | tr ',' ' ') ;;
         --host-cxx=*) HOSTCXX="${arg#*=}" ;;
         --allow-unsupported-compiler) EXTRA="$EXTRA -allow-unsupported-compiler" ;;
+        --no-host-cxx-fallback) FALLBACK=no ;;
         -h|--help)    usage ;;
         *) echo "unknown option: $arg" >&2; exit 1 ;;
     esac
@@ -57,6 +67,61 @@ done
 
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
+
+# --- helpers -----------------------------------------------------------------
+# cc_works CXX: can this compiler build a threaded C++14 program?
+cc_works() {
+    printf '#include <thread>\nint main(){std::thread t([]{});t.join();return 0;}\n' > "$T/t.cpp"
+    "$1" -O2 -std=c++14 -pthread -o "$T/t" "$T/t.cpp" > "$T/log" 2>&1
+}
+
+# cc_probe CXX: sets CC_FAMILY (gcc|clang|unknown) and CC_MAJOR from its macros
+cc_probe() {
+    P=$("$1" -E -dM -x c++ - </dev/null 2>/dev/null)
+    CC_FAMILY=unknown
+    CC_MAJOR=0
+    if echo "$P" | grep -q '^#define __clang__ '; then
+        CC_FAMILY=clang
+        CC_MAJOR=$(echo "$P" | sed -n 's/^#define __clang_major__ \([0-9][0-9]*\)$/\1/p')
+    elif echo "$P" | grep -q '^#define __GNUC__ '; then
+        CC_FAMILY=gcc
+        CC_MAJOR=$(echo "$P" | sed -n 's/^#define __GNUC__ \([0-9][0-9]*\)$/\1/p')
+    fi
+    [ -n "$CC_MAJOR" ] && [ "$CC_MAJOR" != 0 ]
+}
+
+# highest host compiler major accepted by this CUDA toolkit.  Read from the
+# toolkit itself instead of a hard-coded table that goes stale: host_config.h
+# has `#if __GNUC__ > N` and `(__clang_major__ >= N)` (clang: must be *less*).
+host_config_h() { echo "$1/include/crt/host_config.h"; }
+nvcc_max_gcc() {
+    h=$(host_config_h "$1")
+    [ -f "$h" ] || return 0
+    # `#if __GNUC__ > 14` (12.6+), `#if (__GNUC__ > 11) || ...` (11.x)
+    sed -n 's/^#if[[:space:]]*(\{0,1\}[[:space:]]*__GNUC__[[:space:]]*>[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$h" | head -1
+}
+nvcc_max_clang() {
+    h=$(host_config_h "$1")
+    [ -f "$h" ] || return 0
+    n=$(sed -n 's/.*(__clang_major__[[:space:]]*>=[[:space:]]*\([0-9][0-9]*\)).*/\1/p' "$h" | head -1)
+    [ -n "$n" ] && [ "$n" -gt 3 ] && echo $((n - 1))
+}
+
+# try_vulkan CXX: sets HAVE_VULKAN / VK_CFLAGS
+# (headers only: libvulkan is loaded at run time with dlopen)
+try_vulkan() {
+    HAVE_VULKAN=0
+    VK_CFLAGS=""
+    printf '#define VK_NO_PROTOTYPES\n#include <vulkan/vulkan.h>\n#include <dlfcn.h>\nint main(){VkInstance i=VK_NULL_HANDLE;(void)i;return dlopen("x",RTLD_NOW)!=0;}\n' > "$T/vk.cpp"
+    for inc in "" "${VULKAN_SDK:+-I$VULKAN_SDK/include}"; do
+        if "$1" -std=c++14 $inc -o "$T/vk" "$T/vk.cpp" -ldl > "$T/log" 2>&1; then
+            HAVE_VULKAN=1
+            VK_CFLAGS="$inc"
+            return 0
+        fi
+    done
+    return 1
+}
 
 # --- C++ compiler
 CXX="$HOSTCXX"
@@ -66,26 +131,18 @@ if [ -z "$CXX" ]; then
     done
 fi
 [ -z "$CXX" ] && { echo "C++ compiler not found (install g++ or use --host-cxx=)" >&2; exit 1; }
-printf '#include <thread>\nint main(){std::thread t([]{});t.join();return 0;}\n' > "$T/t.cpp"
-if ! $CXX -O2 -std=c++14 -pthread -o "$T/t" "$T/t.cpp" > "$T/log" 2>&1; then
+if ! cc_works "$CXX"; then
     cat "$T/log" >&2
     echo "C++ compiler '$CXX' does not work" >&2
     exit 1
 fi
 echo "c++:       $(command -v $CXX)"
 
-# --- Vulkan (headers only: libvulkan is loaded at run time with dlopen)
+# --- Vulkan
 HAVE_VULKAN=0
 VK_CFLAGS=""
 if [ "$WITH_VULKAN" != no ]; then
-    printf '#define VK_NO_PROTOTYPES\n#include <vulkan/vulkan.h>\n#include <dlfcn.h>\nint main(){VkInstance i=VK_NULL_HANDLE;(void)i;return dlopen("x",RTLD_NOW)!=0;}\n' > "$T/vk.cpp"
-    for inc in "" "${VULKAN_SDK:+-I$VULKAN_SDK/include}"; do
-        if $CXX -std=c++14 $inc -o "$T/vk" "$T/vk.cpp" -ldl > "$T/log" 2>&1; then
-            HAVE_VULKAN=1
-            VK_CFLAGS="$inc"
-            break
-        fi
-    done
+    try_vulkan "$CXX"
     if [ "$HAVE_VULKAN" = 1 ]; then
         echo "vulkan:    headers found (library loaded at run time)"
     elif [ "$WITH_VULKAN" = yes ]; then
@@ -196,15 +253,18 @@ fi
 
 [ -z "$CUDA_DIR" ] && CUDA_DIR=$(dirname "$(dirname "$NVCC")")
 VER=$("$NVCC" --version | sed -n 's/.*release \([0-9]*\.[0-9]*\).*/\1/p')
+[ -z "$VER" ] && VER=0.0
 MAJ=${VER%%.*}
 MIN=${VER#*.}
+[ -z "$MAJ" ] && MAJ=0
+[ -z "$MIN" ] && MIN=0
 echo "nvcc:      $NVCC (CUDA $VER)"
 
 # --- archs
 if [ -z "$ARCHS" ]; then
     SUPPORTED=$("$NVCC" --list-gpu-arch 2>/dev/null | sed -n 's/^compute_\([0-9]*\)$/\1/p')
     if [ -z "$SUPPORTED" ]; then
-        if [ "$MAJ" -ge 12 ] && [ "$MIN" -ge 8 ]; then SUPPORTED="50 52 60 61 70 75 80 86 89 90 100 120"
+        if [ $((MAJ * 10 + MIN)) -ge 128 ]; then SUPPORTED="50 52 60 61 70 75 80 86 89 90 100 120"
         elif [ "$MAJ" -ge 12 ]; then SUPPORTED="50 52 60 61 70 75 80 86 89 90"
         elif [ "$MAJ" -eq 11 ] && [ "$MIN" -ge 8 ]; then SUPPORTED="35 50 52 60 61 70 75 80 86 89 90"
         else SUPPORTED="35 50 52 60 61 70 75 80 86"
@@ -227,19 +287,95 @@ done
 GENCODE="$GENCODE -gencode arch=compute_$LAST,code=compute_$LAST"   # PTX for newer GPUs
 echo "arch:      $ARCHS (+PTX $LAST)"
 
+# --- host compiler vs this CUDA: nvcc refuses a g++/clang that is too new
+# (CUDA 12.8: gcc <= 14, clang <= 19).  Use an older compiler that is already
+# installed, or fall back to -allow-unsupported-compiler.
+MAXG=$(nvcc_max_gcc "$CUDA_DIR")
+MAXC=$(nvcc_max_clang "$CUDA_DIR")
+if cc_probe "$CXX"; then
+    TOO_NEW=0
+    if [ "$CC_FAMILY" = gcc ] && [ -n "$MAXG" ] && [ "$CC_MAJOR" -gt "$MAXG" ]; then TOO_NEW=1; fi
+    if [ "$CC_FAMILY" = clang ] && [ -n "$MAXC" ] && [ "$CC_MAJOR" -gt "$MAXC" ]; then TOO_NEW=1; fi
+    if [ "$TOO_NEW" = 1 ]; then
+        LIMITS=""
+        [ -n "$MAXG" ] && LIMITS="gcc <= $MAXG"
+        [ -n "$MAXC" ] && LIMITS="$LIMITS${LIMITS:+, }clang <= $MAXC"
+        echo "host cxx:  $CXX ($CC_FAMILY $CC_MAJOR) is too new for CUDA $VER (accepts ${LIMITS:-see host_config.h})"
+
+        NEW=""
+        if [ "$FALLBACK" = yes ] && [ -z "$HOSTCXX" ]; then
+            if [ "$CC_FAMILY" = gcc ]; then ORDER="gcc clang"; else ORDER="clang gcc"; fi
+            for fam in $ORDER; do
+                if [ "$fam" = gcc ]; then LIM=$MAXG; else LIM=$MAXC; fi
+                [ -n "$LIM" ] || continue
+                m=$LIM
+                while [ "$m" -ge 3 ]; do
+                    if [ "$fam" = gcc ]; then c="g++-$m"; else c="clang++-$m"; fi
+                    if command -v "$c" >/dev/null 2>&1 && cc_probe "$c" &&
+                       [ "$CC_FAMILY" = "$fam" ] && [ "$CC_MAJOR" -le "$LIM" ] && cc_works "$c"; then
+                        NEW=$c
+                        break
+                    fi
+                    m=$((m - 1))
+                done
+                [ -n "$NEW" ] && break
+            done
+        fi
+
+        if [ -n "$NEW" ]; then
+            CXX=$NEW
+            echo "c++:       $(command -v $CXX) (switched: $CC_FAMILY $CC_MAJOR, supported by CUDA $VER)"
+            if [ "$WITH_VULKAN" != no ] && [ "$HAVE_VULKAN" = 1 ]; then
+                if ! try_vulkan "$CXX"; then
+                    echo "vulkan:    headers not usable with $CXX -> building without Vulkan"
+                fi
+            fi
+        else
+            case " $EXTRA " in *allow-unsupported-compiler*) AUTO_ALLOW=0 ;; *) AUTO_ALLOW=1 ;; esac
+            if [ "$AUTO_ALLOW" = 1 ] && [ "$FALLBACK" = yes ]; then
+                EXTRA="$EXTRA -allow-unsupported-compiler"
+                if [ -n "$HOSTCXX" ]; then
+                    echo "host cxx:  keeping --host-cxx=$HOSTCXX -> passing -allow-unsupported-compiler to nvcc"
+                else
+                    echo "host cxx:  no supported compiler installed -> passing -allow-unsupported-compiler to nvcc"
+                fi
+            else
+                echo "host cxx:  install a supported compiler and use --host-cxx=, or pass --allow-unsupported-compiler" >&2
+                exit 1
+            fi
+        fi
+    fi
+fi
+
 CCBIN="-ccbin $CXX"
 
 # --- test compile
 printf '__global__ void k(int*p){p[0]=1;}\nint main(){return 0;}\n' > "$T/t.cu"
-if ! "$NVCC" $CCBIN $EXTRA -Wno-deprecated-gpu-targets -gencode arch=compute_$LAST,code=sm_$LAST \
-        -o "$T/t" "$T/t.cu" > "$T/log" 2>&1; then
-    cat "$T/log" >&2
-    echo >&2
-    echo "CUDA test compile failed. If the host compiler is not supported, try:" >&2
-    echo "  ./configure --host-cxx=g++-10   (or another supported version)" >&2
-    echo "  ./configure --allow-unsupported-compiler" >&2
-    echo "or build without GPU support: ./configure --without-cuda" >&2
-    exit 1
+nv_try() {
+    "$NVCC" $CCBIN $EXTRA "$@" -Wno-deprecated-gpu-targets -gencode arch=compute_$LAST,code=sm_$LAST \
+        -o "$T/t" "$T/t.cu" > "$T/log" 2>&1
+}
+if ! nv_try; then
+    # glibc >= 2.42 (Ubuntu 25.10+, Fedora 42+...) declares cospi/sinpi/rsqrt with
+    # noexcept (C23 extensions, enabled by _GNU_SOURCE), while CUDA < 13.0 headers
+    # declare them without: "exception specification is incompatible".  Hiding
+    # those declarations from the CUDA host pass with -U_GNU_SOURCE fixes it.
+    if grep -q 'exception specification is incompatible' "$T/log" && nv_try -U_GNU_SOURCE; then
+        EXTRA="$EXTRA -U_GNU_SOURCE"
+        echo "glibc:     newer than CUDA $VER math headers -> using -U_GNU_SOURCE for nvcc"
+    else
+        cat "$T/log" >&2
+        echo >&2
+        echo "CUDA test compile failed. If the host compiler is not supported, try:" >&2
+        if [ -n "$MAXG" ]; then
+            echo "  ./configure --host-cxx=g++-$MAXG   (any version <= $MAXG, e.g. g++-$(($MAXG - 1)))" >&2
+        else
+            echo "  ./configure --host-cxx=g++-13   (or another supported version)" >&2
+        fi
+        echo "  ./configure --allow-unsupported-compiler" >&2
+        echo "or build without GPU support: ./configure --without-cuda" >&2
+        exit 1
+    fi
 fi
 
 cat > config.mk <<EOF

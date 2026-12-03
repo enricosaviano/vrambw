@@ -46,11 +46,11 @@ That's all. `./configure` finds the compiler and CUDA by itself.
 3. If `nvcc` is **not found**, it builds without the CUDA tests. No error.
    It also looks for the Vulkan headers; without them the Vulkan test is not built. No error either.
    It looks for ROCm (`hipcc` in `--rocm`, `$ROCM_PATH`, `/opt/rocm` or `PATH`) and builds for the common AMD GPUs plus the ones in this machine. Without ROCm the ROCm test is not built.
-4. If `nvcc` is found, it asks `nvcc` which GPU architectures it supports and builds code for all of them, plus PTX for the newest one, so future GPUs still work.
+4. If `nvcc` is found, it checks that the C++ compiler is not newer than the toolkit accepts (CUDA 12.8 takes `g++` up to 14). If the default one is too new it uses an older one that is installed (`g++-13`, `g++-12`, ...), and if there is none it passes `-allow-unsupported-compiler` to `nvcc`. Then it asks `nvcc` which GPU architectures it supports and builds code for all of them, plus PTX for the newest one, so future GPUs still work.
    - CUDA 11.4: up to sm_86 (Ampere), down to sm_35 (Kepler)
    - CUDA 12.6: sm_50 (Maxwell) to sm_90 (Hopper)
    - CUDA 12.8: sm_50 to sm_120 (Blackwell)
-5. Compiles a tiny test program, to catch a bad compiler setup early.
+5. Compiles a tiny test program, to catch a bad compiler setup early. If it fails only because glibc declares `cospi`/`sinpi`/`rsqrt` with `noexcept` and the CUDA headers do not, it retries with `-U_GNU_SOURCE` and keeps it in `config.mk`.
 6. Writes `config.mk`. It is a short, readable file: you can edit it by hand.
 
 ### Options
@@ -65,14 +65,15 @@ That's all. `./configure` finds the compiler and CUDA by itself.
 | `--without-rocm` | Do not build the ROCm test, even if ROCm is installed. |
 | `--rocm-arch=LIST` | Build only for these AMD GPUs, e.g. `--rocm-arch=gfx1035` or `gfx1100,gfx90a`. Faster to compile. |
 | `--arch=LIST` | Build only for these GPUs, e.g. `--arch=61` (Pascal) or `--arch=61,75,86`. Much faster to compile. |
-| `--host-cxx=CXX` | C++ compiler to use, also passed to `nvcc` as host compiler (e.g. `g++-10`). |
+| `--host-cxx=CXX` | C++ compiler to use, also passed to `nvcc` as host compiler (e.g. `g++-13`). |
 | `--allow-unsupported-compiler` | Let `nvcc` accept a newer `g++` than it officially supports. |
+| `--no-host-cxx-fallback` | Fail instead of switching to an older `g++`/`clang` when `nvcc` rejects the default one. |
 
 Examples:
 
 ```sh
 ./configure --cuda=/usr/local/cuda-11.4 --host-cxx=g++-10   # old CUDA needs an older g++
-./configure --arch=61                                       # only Pascal cards (P104/P106, GTX 10xx)
+./configure --arch=61                                       # only Pascal cards (GTX 10xx)
 ./configure --without-cuda                                  # machine without NVIDIA GPU
 ```
 
@@ -375,7 +376,10 @@ The Vulkan loader (`libvulkan1`) or a Vulkan driver is not installed: e.g. `mesa
 CUDA is not installed or not where expected. Use `./configure --cuda=/path/to/cuda`.
 
 **Test compile fails / `unsupported GNU version`**
-The CUDA version does not accept your `g++`. Install an older one and use `--host-cxx=g++-10` (or another supported version), or try `--allow-unsupported-compiler`.
+The CUDA version does not accept your `g++`. `./configure` normally handles this by itself: it looks at the toolkit headers (`include/crt/host_config.h`) for the highest accepted version, switches to an older `g++` if one is installed (e.g. `g++-13` on a distro whose default is 15), and if there is none adds `-allow-unsupported-compiler` to `nvcc`. To decide yourself, install an older compiler and use `--host-cxx=g++-13`, or pass `--allow-unsupported-compiler`; `--no-host-cxx-fallback` makes `configure` fail instead of working around it.
+
+**`exception specification is incompatible with that of previous function "cospi"` (or `sinpi`, `rsqrt`)**
+The C library is newer than the CUDA headers: glibc 2.42+ declares these math functions with `noexcept` (C23 extensions, switched on by `_GNU_SOURCE`), CUDA below 13.0/13.1 does not. `./configure` retries with `-U_GNU_SOURCE` and keeps it in `config.mk`, so the build works; if you hit it outside `configure`, add `-U_GNU_SOURCE` to the `nvcc` command line, or install CUDA 13.1+ (or a distro with glibc <= 2.41).
 
 **`CUDA  no usable CUDA GPU (...)`**
 The program was built with CUDA but there is no NVIDIA GPU or driver, or the driver is too old for the CUDA version it was built with. The RAM result is still valid. Check `nvidia-smi`.
